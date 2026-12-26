@@ -6,15 +6,15 @@ Features:
 - Prime finite field F_p arithmetic (+, -, *, /, pow, modular inverse)
 - Polynomial ring F_p[x] (Lagrange interpolation, multiplication, exact division, Horner eval)
 - Real prime-order Elliptic Curve group (BN254 / alt_bn128 G1: y^2 = x^3 + 3 over F_q)
-  with Jacobian projective arithmetic, Miller-Rabin primality check, and nothing-up-my-sleeve
-  hash-to-curve generators (G, H, G_0..G_d)
-- Transparent Pedersen scalar & vector polynomial commitments
+  with Jacobian projective arithmetic, Pippenger multi-scalar multiplication,
+  Miller-Rabin primality check, and hash-to-curve generators (G, H, G_0..G_d)
+- Transparent Pedersen scalar and vector polynomial commitments
 - High-level Arithmetic Circuit Builder -> R1CS (L, R, O) -> QAP (U, V, W, Z) compiler
-- Zero-knowledge blinded QAP Prover & Verifier with Fiat-Shamir non-interactive
-  Schwartz-Zippel identity check, witness-to-QAP Schnorr consistency proof, and
-  batched zero-knowledge polynomial commitment opening proof
+- Zero-knowledge blinded QAP Prover, single-proof Verifier, and randomized batch_verify
+- Built-in circuits including Cubic, Semiprime Factorization, MiMC-Feistel Preimage,
+  and depth-3 Binary Merkle Tree Membership over MiMC-Feistel compression
 
-Zero external dependencies — pure Python 3.12+.
+Zero external dependencies, pure Python 3.12+.
 """
 
 from __future__ import annotations
@@ -25,10 +25,6 @@ import secrets
 import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-
-# =============================================================================
-# 1. Prime Finite Field F_p & Primality Verification
-# =============================================================================
 
 def is_probable_prime(n: int, rounds: int = 24) -> bool:
     """Deterministic/probabilistic Miller-Rabin primality test."""
@@ -68,7 +64,7 @@ class FieldElement:
         self.val: int = val % p
         self.p: int = p
 
-    def _coerce(self, other: Union[int, "FieldElement"]) -> int:
+    def _coerce(self, other: Union[int, FieldElement]) -> int:
         if isinstance(other, FieldElement):
             if other.p != self.p:
                 raise ValueError("Field modulus mismatch")
@@ -138,10 +134,6 @@ class FieldElement:
     def __repr__(self) -> str:
         return f"F({self.val})"
 
-
-# =============================================================================
-# 2. Polynomial Ring F_p[x]
-# =============================================================================
 
 class Polynomial:
     """Univariate polynomial over F_p stored as ascending coefficients [c0, c1, ..., cd]."""
@@ -269,7 +261,6 @@ def lagrange_interpolate(points: Sequence[Tuple[int, int]], p: int) -> Polynomia
     xs = [pt[0] % p for pt in points]
     ys = [pt[1] % p for pt in points]
     n = len(xs)
-    # Build total product M(x) = prod (x - x_j)
     total = vanishing_poly(xs, p)
     result = Polynomial([0], p)
 
@@ -288,11 +279,6 @@ def lagrange_interpolate(points: Sequence[Tuple[int, int]], p: int) -> Polynomia
     return result
 
 
-# =============================================================================
-# 3. Prime-Order Elliptic Curve Group (BN254 / alt_bn128 G1)
-# =============================================================================
-
-# BN254 (alt_bn128) curve parameters: y^2 = x^3 + 3 over F_q, prime order r (cofactor = 1)
 BN254_Q = 21888242871839275222246405745257275088696311157297823662689037894645226208583
 BN254_R = 21888242871839275222246405745257275088548364400416034343698204186575808495617
 BN254_B = 3
@@ -349,7 +335,7 @@ class ECPoint:
         B = (Y1 * Y1) % q
         C = (B * B) % q
         D = (4 * X1 * B) % q
-        E = (3 * A) % q  # a = 0 on BN254
+        E = (3 * A) % q
         X3 = (E * E - 2 * D) % q
         Y3 = (E * (D - X3) - 8 * C) % q
         Z3 = (2 * Y1 * Z1) % q
@@ -439,7 +425,6 @@ def hash_to_curve(domain_sep: bytes) -> ECPoint:
         h = hashlib.sha256(domain_sep + ctr.to_bytes(4, "big")).digest()
         x = int.from_bytes(h, "big") % q
         rhs = (pow(x, 3, q) + BN254_B) % q
-        # Euler criterion: rhs^((q-1)/2) == 1 mod q iff rhs is a quadratic residue
         if pow(rhs, (q - 1) // 2, q) == 1:
             y = pow(rhs, sqrt_exp, q)
             if (y * y) % q == rhs:
@@ -450,18 +435,44 @@ def hash_to_curve(domain_sep: bytes) -> ECPoint:
 
 
 def multi_scalar_mul(points: Sequence[ECPoint], scalars: Sequence[int]) -> ECPoint:
-    """Compute sum(s_i * P_i) with Shamir/binary double-and-add."""
-    acc = EC_INF
-    for pt, sc in zip(points, scalars):
-        k = sc % BN254_R
-        if k != 0:
+    """Compute sum(s_i * P_i) via Pippenger's bucket method with 4-bit windows."""
+    pairs = [(pt, sc % BN254_R) for pt, sc in zip(points, scalars)]
+    pairs = [(pt, k) for pt, k in pairs if k != 0 and not pt.is_infinity()]
+    if not pairs:
+        return EC_INF
+    if len(pairs) <= 3:
+        acc = EC_INF
+        for pt, k in pairs:
             acc = acc + (k * pt)
-    return acc
+        return acc
 
+    w = 4
+    mask = (1 << w) - 1
+    num_buckets = (1 << w) - 1
+    max_bits = max(k.bit_length() for _, k in pairs)
+    num_windows = (max_bits + w - 1) // w
 
-# =============================================================================
-# 4. Pedersen Commitments & Fiat-Shamir Transcript
-# =============================================================================
+    total = EC_INF
+    for win in range(num_windows - 1, -1, -1):
+        if not total.is_infinity():
+            for _ in range(w):
+                total = total.double()
+        buckets = [EC_INF] * num_buckets
+        shift = win * w
+        for pt, k in pairs:
+            digit = (k >> shift) & mask
+            if digit != 0:
+                buckets[digit - 1] = buckets[digit - 1] + pt
+        running = EC_INF
+        window_sum = EC_INF
+        for b in range(num_buckets - 1, -1, -1):
+            if not buckets[b].is_infinity():
+                running = running + buckets[b]
+            if not running.is_infinity():
+                window_sum = window_sum + running
+        total = total + window_sum
+    return total
+
 
 @dataclass
 class PedersenSRS:
@@ -520,10 +531,6 @@ class Transcript:
                 return val
             ctr += 1
 
-
-# =============================================================================
-# 5. Arithmetic Circuit Builder -> R1CS -> QAP Compiler
-# =============================================================================
 
 class LinearCombination:
     """Sparse linear combination of circuit wires: sum(coeff * wire_i)."""
@@ -591,8 +598,8 @@ class R1CS:
 
     p: int
     num_wires: int
-    public_indices: List[int]     # includes wire 0 (constant 1) + public inputs/outputs
-    private_indices: List[int]    # witness-only wires
+    public_indices: List[int]
+    private_indices: List[int]
     wire_names: List[str]
     L: List[List[int]]
     R: List[List[int]]
@@ -638,7 +645,6 @@ class CircuitBuilder:
         self.private_indices: List[int] = []
         self._input_names: Dict[str, int] = {}
         self._constraints: List[Tuple[LinearCombination, LinearCombination, LinearCombination]] = []
-        # Trace evaluators for intermediate wires
         self._evaluators: List[Tuple[int, Callable[[List[int]], int]]] = []
 
     def _alloc_wire(self, name: str, is_public: bool) -> int:
@@ -683,6 +689,21 @@ class CircuitBuilder:
     def assert_equal(self, a: LinearCombination, b: LinearCombination) -> None:
         """Enforce a == b via R1CS constraint (a - b) * 1 == 0."""
         self._constraints.append((a - b, self.const(1), self.const(0)))
+
+    def assert_bool(self, bit: LinearCombination) -> None:
+        """Enforce bit in {0, 1} via R1CS constraint bit * (1 - bit) == 0."""
+        self._constraints.append((bit, self.const(1) - bit, self.const(0)))
+
+    def select(
+        self,
+        bit: LinearCombination,
+        if_zero: LinearCombination,
+        if_one: LinearCombination,
+        name: Optional[str] = None,
+    ) -> LinearCombination:
+        """Return if_zero when bit == 0 and if_one when bit == 1 (1 R1CS constraint)."""
+        diff = self.mul(bit, if_one - if_zero, name=name)
+        return if_zero + diff
 
     def compute_witness(self, inputs: Dict[str, int]) -> List[int]:
         witness = [0] * len(self.wire_names)
@@ -729,56 +750,61 @@ class QAP:
 
     @property
     def max_poly_degree(self) -> int:
-        # Blinded A~, B~, C~ have degree <= m; H~ has degree <= m
         return len(self.domain)
 
 
 def r1cs_to_qap(r1cs: R1CS) -> QAP:
-    """Compile R1CS matrices (L, R, O) into QAP polynomials (U, V, W, Z) via Lagrange interpolation."""
+    """Compile R1CS matrices (L, R, O) into QAP polynomials (U, V, W, Z) via Lagrange basis."""
     m = r1cs.num_constraints
     assert m >= 1, "R1CS must have at least one constraint"
     domain = list(range(1, m + 1))
     p = r1cs.p
 
-    U: List[Polynomial] = []
-    V: List[Polynomial] = []
-    W: List[Polynomial] = []
-    for k in range(r1cs.num_wires):
-        U.append(lagrange_interpolate([(domain[i], r1cs.L[i][k]) for i in range(m)], p))
-        V.append(lagrange_interpolate([(domain[i], r1cs.R[i][k]) for i in range(m)], p))
-        W.append(lagrange_interpolate([(domain[i], r1cs.O[i][k]) for i in range(m)], p))
-
     Z = vanishing_poly(domain, p)
+    basis_coeffs: List[List[int]] = []
+    for i, xi in enumerate(domain):
+        denom = 1
+        for j, xj in enumerate(domain):
+            if i != j:
+                denom = (denom * (xi - xj)) % p
+        num = Z.exact_div(Polynomial([(-xi) % p, 1], p))
+        basis_coeffs.append(num.scale(pow(denom, -1, p)).padded_coeffs(m))
+
+    def _interp_col(mat: List[List[int]], col: int) -> Polynomial:
+        acc = [0] * m
+        for i in range(m):
+            val = mat[i][col]
+            if val != 0:
+                bc = basis_coeffs[i]
+                for d in range(m):
+                    acc[d] = (acc[d] + val * bc[d]) % p
+        return Polynomial(acc, p)
+
+    U = [_interp_col(r1cs.L, k) for k in range(r1cs.num_wires)]
+    V = [_interp_col(r1cs.R, k) for k in range(r1cs.num_wires)]
+    W = [_interp_col(r1cs.O, k) for k in range(r1cs.num_wires)]
+
     return QAP(r1cs=r1cs, domain=domain, U=U, V=V, W=W, Z=Z, circuit_digest=r1cs.digest())
 
-
-# =============================================================================
-# 6. Zero-Knowledge Prover & Verifier (Pedersen + Fiat-Shamir Schwartz-Zippel)
-# =============================================================================
 
 @dataclass
 class ZKProof:
     """Non-interactive zero-knowledge QAP proof."""
 
-    # Private wire & QAP blinding commitments
     wire_commitments: List[ECPoint]
     C_delta_a: ECPoint
     C_delta_b: ECPoint
     C_delta_c: ECPoint
-    # Blinded QAP polynomial commitments
     C_A: ECPoint
     C_B: ECPoint
     C_C: ECPoint
     C_H: ECPoint
-    # Blinded evaluations at Fiat-Shamir challenge z
     eval_a: int
     eval_b: int
     eval_c: int
     eval_h: int
-    # Witness-to-QAP Schnorr consistency proof
     K_wit: ECPoint
     s_wit: int
-    # Batched zero-knowledge polynomial commitment opening proof
     C_mask: ECPoint
     y_mask: int
     resp_poly: List[int]
@@ -795,6 +821,79 @@ def _combine_polys(polys: Sequence[Polynomial], weights: Sequence[int], p: int) 
         if w % p != 0:
             acc = acc + poly.scale(w)
     return acc
+
+
+def _replay_transcript(
+    qap: QAP,
+    public_values: Dict[int, int],
+    proof: ZKProof,
+) -> Tuple[int, int, int]:
+    """Reconstruct Fiat-Shamir challenges (z, gamma, e) from circuit digest, public inputs, and proof."""
+    r1cs = qap.r1cs
+    tr = Transcript()
+    tr.absorb_bytes(b"circuit", qap.circuit_digest)
+    for idx in r1cs.public_indices:
+        tr.absorb_scalar(b"pub", public_values[idx])
+    for cw in proof.wire_commitments:
+        tr.absorb_point(b"Cw", cw)
+    for tag, pt in (
+        (b"Cda", proof.C_delta_a),
+        (b"Cdb", proof.C_delta_b),
+        (b"Cdc", proof.C_delta_c),
+        (b"CA", proof.C_A),
+        (b"CB", proof.C_B),
+        (b"CC", proof.C_C),
+        (b"CH", proof.C_H),
+    ):
+        tr.absorb_point(tag, pt)
+    z = tr.challenge_scalar(b"z_eval", avoid=qap.domain)
+    gamma = tr.challenge_scalar(b"gamma_batch")
+    for tag, sc in (
+        (b"a", proof.eval_a),
+        (b"b", proof.eval_b),
+        (b"c", proof.eval_c),
+        (b"h", proof.eval_h),
+        (b"ym", proof.y_mask),
+    ):
+        tr.absorb_scalar(tag, sc)
+    tr.absorb_point(b"Kwit", proof.K_wit)
+    tr.absorb_point(b"Cmask", proof.C_mask)
+    e = tr.challenge_scalar(b"e_sigma")
+    return z, gamma, e
+
+
+def _check_proof_structure(
+    qap: QAP,
+    srs: PedersenSRS,
+    public_values: Dict[int, int],
+    proof: ZKProof,
+) -> Optional[str]:
+    r1cs = qap.r1cs
+    p = r1cs.p
+    if len(proof.wire_commitments) != len(r1cs.private_indices):
+        return "Wire commitment count mismatch"
+    if len(proof.resp_poly) != len(srs.G_vec):
+        return "Opening polynomial length mismatch"
+    if public_values.get(0, 0) % p != 1:
+        return "Constant wire 0 must equal 1"
+    for idx in r1cs.public_indices:
+        if idx not in public_values:
+            return f"Missing public wire {idx}"
+    all_points = list(proof.wire_commitments) + [
+        proof.C_delta_a,
+        proof.C_delta_b,
+        proof.C_delta_c,
+        proof.C_A,
+        proof.C_B,
+        proof.C_C,
+        proof.C_H,
+        proof.K_wit,
+        proof.C_mask,
+    ]
+    for pt in all_points:
+        if not pt.is_on_curve():
+            return "Invalid elliptic curve point in proof"
+    return None
 
 
 def prove(
@@ -814,7 +913,6 @@ def prove(
     if not ok and not allow_unsatisfied:
         raise ValueError(f"Witness does not satisfy R1CS constraint #{failed_row}")
 
-    # 1. Construct QAP witness polynomials A(x), B(x), C(x) and quotient H(x)
     A = _combine_polys(qap.U, witness, p)
     B = _combine_polys(qap.V, witness, p)
     C = _combine_polys(qap.W, witness, p)
@@ -823,8 +921,6 @@ def prove(
     if not rem.is_zero() and not allow_unsatisfied:
         raise ValueError("QAP divisibility failed: Z(x) does not divide A(x)*B(x) - C(x)")
 
-    # 2. Zero-knowledge polynomial blinding: A~ = A + da*Z, B~ = B + db*Z, C~ = C + dc*Z
-    #    Preserves exact divisibility: A~*B~ - C~ == H~ * Z
     da = _rand_scalar()
     db = _rand_scalar()
     dc = _rand_scalar()
@@ -840,7 +936,6 @@ def prove(
         - Polynomial([dc], p)
     )
 
-    # 3. Pedersen commitments to private wires, QAP blinding scalars, and blinded polynomials
     wire_blinds: Dict[int, int] = {}
     wire_commitments: List[ECPoint] = []
     for k in r1cs.private_indices:
@@ -859,17 +954,21 @@ def prove(
     C_C = srs.commit_poly(C_tilde, rho_C)
     C_H = srs.commit_poly(H_tilde, rho_H)
 
-    # 4. Fiat-Shamir Transcript -> Schwartz-Zippel evaluation challenge z & batching gamma
     tr = Transcript()
     tr.absorb_bytes(b"circuit", qap.circuit_digest)
     for idx in r1cs.public_indices:
         tr.absorb_scalar(b"pub", witness[idx])
     for cw in wire_commitments:
         tr.absorb_point(b"Cw", cw)
-    for tag, pt in [
-        (b"Cda", C_delta_a), (b"Cdb", C_delta_b), (b"Cdc", C_delta_c),
-        (b"CA", C_A), (b"CB", C_B), (b"CC", C_C), (b"CH", C_H),
-    ]:
+    for tag, pt in (
+        (b"Cda", C_delta_a),
+        (b"Cdb", C_delta_b),
+        (b"Cdc", C_delta_c),
+        (b"CA", C_A),
+        (b"CB", C_B),
+        (b"CC", C_C),
+        (b"CH", C_H),
+    ):
         tr.absorb_point(tag, pt)
 
     z = tr.challenge_scalar(b"z_eval", avoid=qap.domain)
@@ -877,13 +976,11 @@ def prove(
     g2 = (gamma * gamma) % p
     g3 = (g2 * gamma) % p
 
-    # 5. Blinded evaluations at z
     eval_a = A_tilde.eval(z)
     eval_b = B_tilde.eval(z)
     eval_c = C_tilde.eval(z)
     eval_h = H_tilde.eval(z)
 
-    # 6. Witness-to-QAP consistency Schnorr commitment
     Z_z = qap.Z.eval(z)
     R_A = (Z_z * r_da) % p
     R_B = (Z_z * r_db) % p
@@ -897,7 +994,6 @@ def prove(
     k_wit = _rand_scalar()
     K_wit = k_wit * srs.H
 
-    # 7. Batched zero-knowledge polynomial commitment opening (Sigma protocol)
     deg_len = len(srs.G_vec)
     P_star = A_tilde + B_tilde.scale(gamma) + C_tilde.scale(g2) + H_tilde.scale(g3)
     rho_star = (rho_A + gamma * rho_B + g2 * rho_C + g3 * rho_H) % p
@@ -908,14 +1004,18 @@ def prove(
     C_mask = srs.commit_poly(mask_poly, rho_mask)
     y_mask = mask_poly.eval(z)
 
-    # 8. Fiat-Shamir Sigma challenge e
-    for tag, sc in [(b"a", eval_a), (b"b", eval_b), (b"c", eval_c), (b"h", eval_h), (b"ym", y_mask)]:
+    for tag, sc in (
+        (b"a", eval_a),
+        (b"b", eval_b),
+        (b"c", eval_c),
+        (b"h", eval_h),
+        (b"ym", y_mask),
+    ):
         tr.absorb_scalar(tag, sc)
     tr.absorb_point(b"Kwit", K_wit)
     tr.absorb_point(b"Cmask", C_mask)
     e = tr.challenge_scalar(b"e_sigma")
 
-    # 9. Zero-knowledge Sigma responses
     s_wit = (k_wit + e * R_wit) % p
     p_star_coeffs = P_star.padded_coeffs(deg_len)
     resp_poly = [(mask_coeffs[j] + e * p_star_coeffs[j]) % p for j in range(deg_len)]
@@ -953,63 +1053,22 @@ def verify(
     Verify a non-interactive zero-knowledge QAP proof against public inputs only.
     Returns (is_valid, reason).
     """
+    err = _check_proof_structure(qap, srs, public_values, proof)
+    if err is not None:
+        return False, err
+
     r1cs = qap.r1cs
     p = r1cs.p
-
-    # Structural & curve membership checks
-    if len(proof.wire_commitments) != len(r1cs.private_indices):
-        return False, "Wire commitment count mismatch"
-    if len(proof.resp_poly) != len(srs.G_vec):
-        return False, "Opening polynomial length mismatch"
-    if public_values.get(0, 0) % p != 1:
-        return False, "Constant wire 0 must equal 1"
-
-    all_points = list(proof.wire_commitments) + [
-        proof.C_delta_a, proof.C_delta_b, proof.C_delta_c,
-        proof.C_A, proof.C_B, proof.C_C, proof.C_H,
-        proof.K_wit, proof.C_mask,
-    ]
-    for pt in all_points:
-        if not pt.is_on_curve():
-            return False, "Invalid elliptic curve point in proof"
-
-    # Reconstruct Fiat-Shamir challenges
-    tr = Transcript()
-    tr.absorb_bytes(b"circuit", qap.circuit_digest)
-    for idx in r1cs.public_indices:
-        if idx not in public_values:
-            return False, f"Missing public wire {idx}"
-        tr.absorb_scalar(b"pub", public_values[idx])
-    for cw in proof.wire_commitments:
-        tr.absorb_point(b"Cw", cw)
-    for tag, pt in [
-        (b"Cda", proof.C_delta_a), (b"Cdb", proof.C_delta_b), (b"Cdc", proof.C_delta_c),
-        (b"CA", proof.C_A), (b"CB", proof.C_B), (b"CC", proof.C_C), (b"CH", proof.C_H),
-    ]:
-        tr.absorb_point(tag, pt)
-
-    z = tr.challenge_scalar(b"z_eval", avoid=qap.domain)
-    gamma = tr.challenge_scalar(b"gamma_batch")
+    z, gamma, e = _replay_transcript(qap, public_values, proof)
     g2 = (gamma * gamma) % p
     g3 = (g2 * gamma) % p
 
-    for tag, sc in [
-        (b"a", proof.eval_a), (b"b", proof.eval_b), (b"c", proof.eval_c),
-        (b"h", proof.eval_h), (b"ym", proof.y_mask),
-    ]:
-        tr.absorb_scalar(tag, sc)
-    tr.absorb_point(b"Kwit", proof.K_wit)
-    tr.absorb_point(b"Cmask", proof.C_mask)
-    e = tr.challenge_scalar(b"e_sigma")
-
-    # Check 1: QAP Divisibility Identity at z (Schwartz-Zippel)
     Z_z = qap.Z.eval(z)
     lhs_qap = (proof.eval_a * proof.eval_b - proof.eval_c) % p
     rhs_qap = (proof.eval_h * Z_z) % p
     if lhs_qap != rhs_qap:
         return False, "QAP divisibility check failed: A(z)*B(z) - C(z) != H(z)*Z(z)"
 
-    # Check 2: Witness-to-QAP Linear Consistency & Public Input Binding (Schnorr)
     a_pub = sum(public_values[k] * qap.U[k].eval(z) for k in r1cs.public_indices) % p
     b_pub = sum(public_values[k] * qap.V[k].eval(z) for k in r1cs.public_indices) % p
     c_pub = sum(public_values[k] * qap.W[k].eval(z) for k in r1cs.public_indices) % p
@@ -1018,7 +1077,6 @@ def verify(
     v_priv = [qap.V[k].eval(z) for k in r1cs.private_indices]
     w_priv = [qap.W[k].eval(z) for k in r1cs.private_indices]
 
-    # Batch linear scalars for a single MSM over private wire commitments
     batched_wire_scalars = [
         (u_priv[i] + gamma * v_priv[i] + g2 * w_priv[i]) % p
         for i in range(len(r1cs.private_indices))
@@ -1035,7 +1093,6 @@ def verify(
     if proof.s_wit * srs.H != proof.K_wit + e * D_wit:
         return False, "Witness-to-QAP consistency Schnorr verification failed"
 
-    # Check 3: Batched Zero-Knowledge Polynomial Commitment Opening
     C_star = proof.C_A + gamma * proof.C_B + g2 * proof.C_C + g3 * proof.C_H
     y_star = (proof.eval_a + gamma * proof.eval_b + g2 * proof.eval_c + g3 * proof.eval_h) % p
 
@@ -1052,9 +1109,108 @@ def verify(
     return True, "OK"
 
 
-# =============================================================================
-# 7. Built-in Verification Suite
-# =============================================================================
+def batch_verify(
+    items: Sequence[Tuple[QAP, PedersenSRS, Dict[int, int], ZKProof]],
+) -> Tuple[bool, str]:
+    """
+    Verify multiple independent ZKProof instances simultaneously using fresh
+    verifier-sampled random linear combination weights over BN254 G1.
+    Folds shared SRS generators (G, H, G_vec) across all proofs into one MSM.
+    """
+    if not items:
+        return False, "Empty proof batch"
+
+    ref_srs = max((srs for _, srs, _, _ in items), key=lambda s: len(s.G_vec))
+    max_g_len = len(ref_srs.G_vec)
+    p = BN254_R
+
+    acc_G = 0
+    acc_H = 0
+    acc_G_vec = [0] * max_g_len
+    extra_points: List[ECPoint] = []
+    extra_scalars: List[int] = []
+
+    for idx, (qap, srs, public_values, proof) in enumerate(items):
+        if qap.r1cs.p != p:
+            return False, f"Proof #{idx}: Unsupported field modulus"
+        if srs.G != ref_srs.G or srs.H != ref_srs.H:
+            return False, f"Proof #{idx}: Incompatible SRS base generators"
+        for d, pt in enumerate(srs.G_vec):
+            if pt != ref_srs.G_vec[d]:
+                return False, f"Proof #{idx}: Incompatible SRS polynomial basis at index {d}"
+
+        err = _check_proof_structure(qap, srs, public_values, proof)
+        if err is not None:
+            return False, f"Proof #{idx}: {err}"
+
+        r1cs = qap.r1cs
+        z, gamma, e = _replay_transcript(qap, public_values, proof)
+        g2 = (gamma * gamma) % p
+        g3 = (g2 * gamma) % p
+
+        Z_z = qap.Z.eval(z)
+        lhs_qap = (proof.eval_a * proof.eval_b - proof.eval_c) % p
+        rhs_qap = (proof.eval_h * Z_z) % p
+        if lhs_qap != rhs_qap:
+            return False, f"Proof #{idx}: QAP divisibility check failed"
+
+        y_star = (proof.eval_a + gamma * proof.eval_b + g2 * proof.eval_c + g3 * proof.eval_h) % p
+        lhs_eval = Polynomial(proof.resp_poly, p).eval(z)
+        rhs_eval = (proof.y_mask + e * y_star) % p
+        if lhs_eval != rhs_eval:
+            return False, f"Proof #{idx}: Polynomial evaluation opening failed"
+
+        lam = _rand_scalar()
+        mu = _rand_scalar()
+
+        a_pub = sum(public_values[k] * qap.U[k].eval(z) for k in r1cs.public_indices) % p
+        b_pub = sum(public_values[k] * qap.V[k].eval(z) for k in r1cs.public_indices) % p
+        c_pub = sum(public_values[k] * qap.W[k].eval(z) for k in r1cs.public_indices) % p
+        claimed_priv_eval = (
+            (proof.eval_a - a_pub)
+            + gamma * (proof.eval_b - b_pub)
+            + g2 * (proof.eval_c - c_pub)
+        ) % p
+
+        lam_e = (lam * e) % p
+        lam_e_Z = (lam_e * Z_z) % p
+
+        acc_G = (acc_G - lam_e * claimed_priv_eval) % p
+        acc_H = (acc_H - lam * proof.s_wit + mu * proof.resp_blind) % p
+
+        extra_points.append(proof.K_wit)
+        extra_scalars.append(lam)
+
+        for k, cw in zip(r1cs.private_indices, proof.wire_commitments):
+            alpha_k = (qap.U[k].eval(z) + gamma * qap.V[k].eval(z) + g2 * qap.W[k].eval(z)) % p
+            extra_points.append(cw)
+            extra_scalars.append((lam_e * alpha_k) % p)
+
+        extra_points.extend([proof.C_delta_a, proof.C_delta_b, proof.C_delta_c])
+        extra_scalars.extend([lam_e_Z, (lam_e_Z * gamma) % p, (lam_e_Z * g2) % p])
+
+        for d, coef in enumerate(proof.resp_poly):
+            acc_G_vec[d] = (acc_G_vec[d] + mu * coef) % p
+
+        neg_mu = (-mu) % p
+        neg_mu_e = (neg_mu * e) % p
+        extra_points.extend([proof.C_mask, proof.C_A, proof.C_B, proof.C_C, proof.C_H])
+        extra_scalars.extend([
+            neg_mu,
+            neg_mu_e,
+            (neg_mu_e * gamma) % p,
+            (neg_mu_e * g2) % p,
+            (neg_mu_e * g3) % p,
+        ])
+
+    all_points = [ref_srs.G, ref_srs.H] + ref_srs.G_vec + extra_points
+    all_scalars = [acc_G, acc_H] + acc_G_vec + extra_scalars
+    combined = multi_scalar_mul(all_points, all_scalars)
+    if not combined.is_infinity():
+        return False, "Batched elliptic curve linear combination check failed"
+
+    return True, "OK"
+
 
 def _mimc_feistel_plain(x_l: int, x_r: int, round_consts: Sequence[int], p: int) -> Tuple[int, int]:
     """Reference MiMC-Feistel permutation over F_p: (L, R) -> (R + (L + c_i)^3, L)."""
@@ -1066,27 +1222,125 @@ def _mimc_feistel_plain(x_l: int, x_r: int, round_consts: Sequence[int], p: int)
     return l_val, r_val
 
 
+def mimc_compress(
+    left: int,
+    right: int,
+    round_consts: Sequence[int],
+    p: int = BN254_R,
+) -> int:
+    """2-to-1 MiMC-Feistel compression with Davies-Meyer feed-forward over F_p."""
+    l_out, _ = _mimc_feistel_plain(left, right, round_consts, p)
+    return (l_out + left + right) % p
+
+
+def mimc_compress_circuit(
+    cb: CircuitBuilder,
+    left: LinearCombination,
+    right: LinearCombination,
+    round_consts: Sequence[int],
+    prefix: str,
+) -> LinearCombination:
+    """R1CS gadget matching mimc_compress(left, right, round_consts, p)."""
+    cur_l, cur_r = left, right
+    for i, rc in enumerate(round_consts):
+        t_cube = cb.cube(cur_l + rc, name=f"{prefix}_r{i}_cube")
+        cur_l, cur_r = cur_r + t_cube, cur_l
+    return cur_l + left + right
+
+
+class MerkleTree:
+    """Fixed-depth binary Merkle tree using MiMC-Feistel 2-to-1 compression."""
+
+    def __init__(
+        self,
+        leaves: Sequence[int],
+        round_consts: Sequence[int],
+        p: int = BN254_R,
+    ) -> None:
+        n = len(leaves)
+        if n < 2 or (n & (n - 1)) != 0:
+            raise ValueError("Merkle tree leaf count must be a power of 2 >= 2")
+        self.p = p
+        self.round_consts = list(round_consts)
+        self.depth = n.bit_length() - 1
+        self.levels: List[List[int]] = [[x % p for x in leaves]]
+        cur = self.levels[0]
+        while len(cur) > 1:
+            nxt = [
+                mimc_compress(cur[i], cur[i + 1], self.round_consts, p)
+                for i in range(0, len(cur), 2)
+            ]
+            self.levels.append(nxt)
+            cur = nxt
+
+    @property
+    def root(self) -> int:
+        return self.levels[-1][0]
+
+    def auth_path(self, index: int) -> Tuple[List[int], List[int]]:
+        """Return (siblings, path_bits) for leaf at index (bit=0: left child, bit=1: right child)."""
+        if not (0 <= index < len(self.levels[0])):
+            raise IndexError("Leaf index out of range")
+        siblings: List[int] = []
+        path_bits: List[int] = []
+        idx = index
+        for lvl in range(self.depth):
+            path_bits.append(idx & 1)
+            siblings.append(self.levels[lvl][idx ^ 1])
+            idx >>= 1
+        return siblings, path_bits
+
+
+def build_merkle_membership_circuit(
+    depth: int,
+    round_consts: Sequence[int],
+    p: int = BN254_R,
+) -> CircuitBuilder:
+    """
+    Build an R1CS circuit proving knowledge of a secret leaf, authentication path,
+    and path direction bits that hash to a public Merkle root.
+    """
+    cb = CircuitBuilder(p)
+    root_pub = cb.public_input("root")
+    cur = cb.private_input("leaf")
+    for lvl in range(depth):
+        sib = cb.private_input(f"sib_{lvl}")
+        bit = cb.private_input(f"bit_{lvl}")
+        cb.assert_bool(bit)
+        left = cb.select(bit, cur, sib, name=f"lvl{lvl}_left")
+        right = cur + sib - left
+        cur = mimc_compress_circuit(cb, left, right, round_consts, prefix=f"lvl{lvl}")
+    cb.assert_equal(cur, root_pub)
+    return cb
+
+
+def merkle_witness_inputs(
+    leaf: int,
+    siblings: Sequence[int],
+    path_bits: Sequence[int],
+    root: int,
+) -> Dict[str, int]:
+    inputs: Dict[str, int] = {"leaf": leaf, "root": root}
+    for lvl, (sib, bit) in enumerate(zip(siblings, path_bits)):
+        inputs[f"sib_{lvl}"] = sib
+        inputs[f"bit_{lvl}"] = bit
+    return inputs
+
+
 def run_verification_suite() -> None:
     t0 = time.perf_counter()
-    print("=" * 76)
     print("R1CS-to-QAP Zero-Knowledge Proof (SNARK-Style) Verification Suite")
-    print("=" * 76)
 
-    # ------------------------------------------------------------------
-    # [1] Finite Field, Polynomial Ring, & Prime-Order EC Group Checks
-    # ------------------------------------------------------------------
     print("\n[1] Prime Field F_r, Polynomial Ring F_r[x], & BN254 Elliptic Curve Checks")
     assert is_probable_prime(BN254_Q), "BN254 base field q must be prime"
     assert is_probable_prime(BN254_R), "BN254 scalar field r must be prime"
 
-    # Field arithmetic sanity
     fa = FieldElement(1234567890123456789, BN254_R)
     fb = FieldElement(9876543210987654321, BN254_R)
     assert (fa / fb) * fb == fa
     assert (fa ** 5) * (fa ** -5) == FieldElement(1, BN254_R)
 
-    # Polynomial interpolation & exact division sanity
-    pts = [(1, 7), (2, 19), (3, 39), (4, 67)]  # 4x^2 + 3
+    pts = [(1, 7), (2, 19), (3, 39), (4, 67)]
     poly = lagrange_interpolate(pts, BN254_R)
     for x_i, y_i in pts:
         assert poly.eval(x_i) == y_i
@@ -1094,19 +1348,22 @@ def run_verification_suite() -> None:
     prod = poly * z_poly
     assert prod.exact_div(z_poly) == poly
 
-    # Curve group order & generators
     srs_check = PedersenSRS.setup(max_degree=16)
     assert EC_G.is_on_curve() and (BN254_R * EC_G).is_infinity()
     assert srs_check.H.is_on_curve() and (BN254_R * srs_check.H).is_infinity()
     assert srs_check.H != EC_G
     assert (17 * EC_G + 25 * EC_G) == (42 * EC_G)
     assert (42 * EC_G - 17 * EC_G) == (25 * EC_G)
-    print(f"  PASS  BN254 q (254-bit prime), r (254-bit prime), r*G == INF, r*H == INF, H != G")
-    print(f"  PASS  F_r field laws, Lagrange interpolation, exact division, Jacobian EC ops")
 
-    # ------------------------------------------------------------------
-    # [2] Circuit 1: Cubic Equation (x^3 + x + 5 == y, proving x = 3)
-    # ------------------------------------------------------------------
+    msm_scalars = [_rand_scalar() for _ in range(8)]
+    msm_pts = srs_check.G_vec[:8]
+    naive_msm = EC_INF
+    for pt, sc in zip(msm_pts, msm_scalars):
+        naive_msm = naive_msm + (sc * pt)
+    assert multi_scalar_mul(msm_pts, msm_scalars) == naive_msm
+    print("  PASS  BN254 q (254-bit prime), r (254-bit prime), r*G == INF, r*H == INF, H != G")
+    print("  PASS  F_r field laws, Lagrange interpolation, exact division, Jacobian EC & Pippenger MSM")
+
     print("\n[2] Circuit 1: Cubic Equation (x^3 + x + 5 == 35, private witness x = 3)")
     cb1 = CircuitBuilder()
     y_pub = cb1.public_input("y")
@@ -1132,9 +1389,6 @@ def run_verification_suite() -> None:
         f"prove={t_prove:.1f}ms, verify={t_ver:.1f}ms | valid={ok1}"
     )
 
-    # ------------------------------------------------------------------
-    # [3] Circuit 2: Factorization / Quadratic & MiMC-Feistel Hash Preimage
-    # ------------------------------------------------------------------
     print("\n[3] Circuit 2a: Semiprime Factorization & Quadratic Relation (p*q == N, p^2 + q == S)")
     cb2 = CircuitBuilder()
     N_pub = cb2.public_input("N")
@@ -1149,7 +1403,6 @@ def run_verification_suite() -> None:
     r1cs2 = cb2.to_r1cs()
     qap2 = r1cs_to_qap(r1cs2)
     srs2 = PedersenSRS.setup(qap2.max_poly_degree)
-    # Secret factors p=1009, q=2017 -> N = 2035153, S = 1009^2 + 2017 = 1020098
     wit2 = cb2.compute_witness({"p": 1009, "q": 2017, "N": 1009 * 2017, "S": 1009 ** 2 + 2017})
     pub2 = cb2.extract_public_values(wit2)
     proof2 = prove(qap2, srs2, wit2)
@@ -1202,13 +1455,131 @@ def run_verification_suite() -> None:
         f"prove={t_prove3:.1f}ms, verify={t_ver3:.1f}ms) -> valid={ok3}"
     )
 
-    # ------------------------------------------------------------------
-    # [5] Soundness Attacks (All MUST be Rejected)
-    # ------------------------------------------------------------------
-    print("\n[5] Soundness Verification (Forged Witness, Quotient, Commitment, Evaluation)")
+    print("\n[5] Circuit 3: Zero-Knowledge Binary Merkle Tree Membership (depth 3, 8 leaves)")
+    merkle_leaves = [
+        int.from_bytes(hashlib.sha256(f"leaf-{i}".encode()).digest(), "big") % BN254_R
+        for i in range(8)
+    ]
+    tree = MerkleTree(merkle_leaves, round_consts, BN254_R)
+    cb_m = build_merkle_membership_circuit(depth=3, round_consts=round_consts, p=BN254_R)
+    r1cs_m = cb_m.to_r1cs()
+    qap_m = r1cs_to_qap(r1cs_m)
+    srs_m = PedersenSRS.setup(qap_m.max_poly_degree)
 
-    # 5a. Wrong witness caught by honest prover AND rejected by verifier if prover cheats
-    bad_wit = cb1.compute_witness({"x": 4, "y": 35})  # 4^3 + 4 + 5 = 73 != 35
+    leaf_idx = 5
+    sibs5, bits5 = tree.auth_path(leaf_idx)
+    wit_m = cb_m.compute_witness(merkle_witness_inputs(merkle_leaves[leaf_idx], sibs5, bits5, tree.root))
+    pub_m = cb_m.extract_public_values(wit_m)
+    t_pm = time.perf_counter()
+    proof_m = prove(qap_m, srs_m, wit_m)
+    t_prove_m = (time.perf_counter() - t_pm) * 1000
+    t_vm = time.perf_counter()
+    ok_m, msg_m = verify(qap_m, srs_m, pub_m, proof_m)
+    t_ver_m = (time.perf_counter() - t_vm) * 1000
+    assert ok_m, f"Merkle membership proof failed: {msg_m}"
+    print(
+        f"  PASS  leaf #{leaf_idx} membership proven in ZK "
+        f"({r1cs_m.num_constraints} constraints, {r1cs_m.num_wires} wires, "
+        f"prove={t_prove_m:.1f}ms, verify={t_ver_m:.1f}ms) -> valid={ok_m}"
+    )
+
+    bad_leaf_wit = cb_m.compute_witness(
+        merkle_witness_inputs((merkle_leaves[leaf_idx] + 1) % BN254_R, sibs5, bits5, tree.root)
+    )
+    try:
+        prove(qap_m, srs_m, bad_leaf_wit)
+        raise AssertionError("Honest prover must reject tampered leaf")
+    except ValueError:
+        pass
+    ok_bl, msg_bl = verify(qap_m, srs_m, pub_m, prove(qap_m, srs_m, bad_leaf_wit, allow_unsatisfied=True))
+    assert not ok_bl
+    print(f"  PASS  rejected tampered Merkle leaf: {msg_bl}")
+
+    bad_sibs = list(sibs5)
+    bad_sibs[1] = (bad_sibs[1] + 1) % BN254_R
+    bad_sib_wit = cb_m.compute_witness(
+        merkle_witness_inputs(merkle_leaves[leaf_idx], bad_sibs, bits5, tree.root)
+    )
+    try:
+        prove(qap_m, srs_m, bad_sib_wit)
+        raise AssertionError("Honest prover must reject tampered sibling")
+    except ValueError:
+        pass
+    ok_bs, msg_bs = verify(qap_m, srs_m, pub_m, prove(qap_m, srs_m, bad_sib_wit, allow_unsatisfied=True))
+    assert not ok_bs
+    print(f"  PASS  rejected tampered Merkle sibling: {msg_bs}")
+
+    bad_root_pub = dict(pub_m)
+    bad_root_pub[1] = (tree.root + 1) % BN254_R
+    ok_br, msg_br = verify(qap_m, srs_m, bad_root_pub, proof_m)
+    assert not ok_br
+    print(f"  PASS  rejected tampered Merkle root: {msg_br}")
+
+    bad_bits = list(bits5)
+    bad_bits[0] = 2
+    bad_bit_wit = cb_m.compute_witness(
+        merkle_witness_inputs(merkle_leaves[leaf_idx], sibs5, bad_bits, tree.root)
+    )
+    ok_bb, msg_bb = verify(qap_m, srs_m, pub_m, prove(qap_m, srs_m, bad_bit_wit, allow_unsatisfied=True))
+    assert not ok_bb
+    print(f"  PASS  rejected non-binary Merkle path selector: {msg_bb}")
+
+    print("\n[6] Randomized Batch Verification (batch_verify via Random Linear Combination)")
+    merkle_batch: List[Tuple[QAP, PedersenSRS, Dict[int, int], ZKProof]] = []
+    for idx in (0, 2, 5, 7):
+        sibs_i, bits_i = tree.auth_path(idx)
+        wit_i = cb_m.compute_witness(merkle_witness_inputs(merkle_leaves[idx], sibs_i, bits_i, tree.root))
+        pub_i = cb_m.extract_public_values(wit_i)
+        merkle_batch.append((qap_m, srs_m, pub_i, prove(qap_m, srs_m, wit_i)))
+
+    t_ind = time.perf_counter()
+    for q_i, s_i, p_i, pr_i in merkle_batch:
+        ok_i, _ = verify(q_i, s_i, p_i, pr_i)
+        assert ok_i
+    t_ind_ms = (time.perf_counter() - t_ind) * 1000
+
+    t_bv = time.perf_counter()
+    ok_bm, msg_bm = batch_verify(merkle_batch)
+    t_bv_ms = (time.perf_counter() - t_bv) * 1000
+    assert ok_bm, f"Homogeneous batch_verify failed: {msg_bm}"
+    print(
+        f"  PASS  4 Merkle proofs batch_verify={t_bv_ms:.1f}ms vs individual={t_ind_ms:.1f}ms "
+        f"({t_ind_ms / t_bv_ms:.2f}x speedup) -> valid={ok_bm}"
+    )
+
+    mixed_batch = [
+        (qap1, srs1, pub1, proof1),
+        (qap2, srs2, pub2, proof2),
+        (qap3, srs3, pub3, proof3),
+        (qap_m, srs_m, pub_m, proof_m),
+    ]
+    ok_mix, msg_mix = batch_verify(mixed_batch)
+    assert ok_mix, f"Heterogeneous batch_verify failed: {msg_mix}"
+    print(f"  PASS  4 heterogeneous circuits verified in one batch_verify call -> valid={ok_mix}")
+
+    corrupt_swit = ZKProof(**{**merkle_batch[2][3].__dict__, "s_wit": (merkle_batch[2][3].s_wit + 1) % BN254_R})
+    bad_batch_swit = list(merkle_batch)
+    bad_batch_swit[2] = (qap_m, srs_m, merkle_batch[2][2], corrupt_swit)
+    ok_bsw, msg_bsw = batch_verify(bad_batch_swit)
+    assert not ok_bsw and "linear combination" in msg_bsw
+    print(f"  PASS  batch_verify rejected corrupted s_wit in proof #2: {msg_bsw}")
+
+    corrupt_rb = ZKProof(**{**merkle_batch[1][3].__dict__, "resp_blind": (merkle_batch[1][3].resp_blind + 1) % BN254_R})
+    bad_batch_rb = list(merkle_batch)
+    bad_batch_rb[1] = (qap_m, srs_m, merkle_batch[1][2], corrupt_rb)
+    ok_brb, msg_brb = batch_verify(bad_batch_rb)
+    assert not ok_brb and "linear combination" in msg_brb
+    print(f"  PASS  batch_verify rejected corrupted resp_blind in proof #1: {msg_brb}")
+
+    corrupt_ch = ZKProof(**{**merkle_batch[3][3].__dict__, "C_H": merkle_batch[3][3].C_H + EC_G})
+    bad_batch_ch = list(merkle_batch)
+    bad_batch_ch[3] = (qap_m, srs_m, merkle_batch[3][2], corrupt_ch)
+    ok_bch, msg_bch = batch_verify(bad_batch_ch)
+    assert not ok_bch
+    print(f"  PASS  batch_verify rejected corrupted C_H in proof #3: {msg_bch}")
+
+    print("\n[7] Soundness Verification (Forged Witness, Quotient, Commitment, Evaluation)")
+    bad_wit = cb1.compute_witness({"x": 4, "y": 35})
     try:
         prove(qap1, srs1, bad_wit)
         raise AssertionError("Honest prover should reject unsatisfied witness")
@@ -1217,28 +1588,24 @@ def run_verification_suite() -> None:
 
     forged_wit_proof = prove(qap1, srs1, bad_wit, allow_unsatisfied=True)
     ok_fw, msg_fw = verify(qap1, srs1, pub1, forged_wit_proof)
-    assert not ok_fw, "Verifier MUST reject forged proof from wrong witness!"
+    assert not ok_fw, "Verifier must reject forged proof from wrong witness"
     print(f"  PASS  verifier rejected cheating prover (wrong witness x=4): {msg_fw}")
 
-    # 5b. Tampered QAP quotient evaluation h -> h + 1
     tampered_h = ZKProof(**{**proof1.__dict__, "eval_h": (proof1.eval_h + 1) % BN254_R})
     ok_th, msg_th = verify(qap1, srs1, pub1, tampered_h)
     assert not ok_th
     print(f"  PASS  verifier rejected tampered QAP quotient h: {msg_th}")
 
-    # 5c. Tampered QAP quotient commitment C_H -> C_H + G
     tampered_CH = ZKProof(**{**proof1.__dict__, "C_H": proof1.C_H + EC_G})
     ok_tCH, msg_tCH = verify(qap1, srs1, pub1, tampered_CH)
     assert not ok_tCH
     print(f"  PASS  verifier rejected tampered quotient commitment C_H: {msg_tCH}")
 
-    # 5d. Tampered polynomial evaluation a -> a + 1
     tampered_a = ZKProof(**{**proof1.__dict__, "eval_a": (proof1.eval_a + 1) % BN254_R})
     ok_ta, msg_ta = verify(qap1, srs1, pub1, tampered_a)
     assert not ok_ta
     print(f"  PASS  verifier rejected tampered evaluation a: {msg_ta}")
 
-    # 5e. Tampered wire commitment C_w[0] -> C_w[0] + G
     bad_wcomms = list(proof1.wire_commitments)
     bad_wcomms[0] = bad_wcomms[0] + EC_G
     tampered_cw = ZKProof(**{**proof1.__dict__, "wire_commitments": bad_wcomms})
@@ -1246,26 +1613,13 @@ def run_verification_suite() -> None:
     assert not ok_tcw
     print(f"  PASS  verifier rejected tampered wire commitment C_w: {msg_tcw}")
 
-    # 5f. Tampered public output y = 36 instead of 35
     bad_pub = dict(pub1)
     bad_pub[1] = 36
     ok_pub, msg_pub = verify(qap1, srs1, bad_pub, proof1)
     assert not ok_pub
     print(f"  PASS  verifier rejected mismatched public output y=36: {msg_pub}")
 
-    # 5g. Targeted evaluation forgery that satisfies Check 1 (A*B - C == H*Z) -> caught by Check 2
-    tr_tmp = Transcript()
-    tr_tmp.absorb_bytes(b"circuit", qap1.circuit_digest)
-    for idx in r1cs1.public_indices:
-        tr_tmp.absorb_scalar(b"pub", pub1[idx])
-    for cw in proof1.wire_commitments:
-        tr_tmp.absorb_point(b"Cw", cw)
-    for tag, pt in [
-        (b"Cda", proof1.C_delta_a), (b"Cdb", proof1.C_delta_b), (b"Cdc", proof1.C_delta_c),
-        (b"CA", proof1.C_A), (b"CB", proof1.C_B), (b"CC", proof1.C_C), (b"CH", proof1.C_H),
-    ]:
-        tr_tmp.absorb_point(tag, pt)
-    z1 = tr_tmp.challenge_scalar(b"z_eval", avoid=qap1.domain)
+    z1, _, _ = _replay_transcript(qap1, pub1, proof1)
     fake_a = (proof1.eval_a + 1) % BN254_R
     fake_h = ((fake_a * proof1.eval_b - proof1.eval_c) * pow(qap1.Z.eval(z1), -1, BN254_R)) % BN254_R
     forged_eval = ZKProof(**{**proof1.__dict__, "eval_a": fake_a, "eval_h": fake_h})
@@ -1273,13 +1627,11 @@ def run_verification_suite() -> None:
     assert not ok_fe and "Schnorr" in msg_fe
     print(f"  PASS  verifier rejected forged consistent (a, h) pair: {msg_fe}")
 
-    # 5h. Targeted Schnorr response tampering -> caught by Check 2
     tampered_swit = ZKProof(**{**proof1.__dict__, "s_wit": (proof1.s_wit + 1) % BN254_R})
     ok_sw, msg_sw = verify(qap1, srs1, pub1, tampered_swit)
     assert not ok_sw and "Schnorr" in msg_sw
     print(f"  PASS  verifier rejected tampered Schnorr response s_wit: {msg_sw}")
 
-    # 5i. Targeted polynomial opening response tampering -> caught by Check 3
     bad_rpoly = list(proof1.resp_poly)
     bad_rpoly[0] = (bad_rpoly[0] + 1) % BN254_R
     tampered_rp = ZKProof(**{**proof1.__dict__, "resp_poly": bad_rpoly})
@@ -1287,10 +1639,7 @@ def run_verification_suite() -> None:
     assert not ok_rp and "commitment opening" in msg_rp
     print(f"  PASS  verifier rejected tampered opening polynomial resp_poly: {msg_rp}")
 
-    # ------------------------------------------------------------------
-    # [6] Zero-Knowledge Property (Randomized Blinding Indistinguishability)
-    # ------------------------------------------------------------------
-    print("\n[6] Zero-Knowledge Randomized Blinding Verification")
+    print("\n[8] Zero-Knowledge Randomized Blinding Verification")
     proof_zk_1 = prove(qap1, srs1, wit1)
     proof_zk_2 = prove(qap1, srs1, wit1)
     ok_z1, _ = verify(qap1, srs1, pub1, proof_zk_1)
@@ -1313,9 +1662,7 @@ def run_verification_suite() -> None:
     )
 
     elapsed = time.perf_counter() - t0
-    print("\n" + "=" * 76)
-    print(f"ALL 6 VERIFICATION SUITES PASSED in {elapsed:.2f}s")
-    print("=" * 76)
+    print(f"\nALL 8 VERIFICATION SUITES PASSED in {elapsed:.2f}s")
 
 
 if __name__ == "__main__":
